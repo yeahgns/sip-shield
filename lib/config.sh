@@ -123,6 +123,16 @@ _ensure_conf_key() {
 #   - management ports already dropped for non-loopback (e.g. 8088/8089 added by
 #     hand) join MGMT_PORTS so the 5-minute check keeps them too.
 # The original file is kept as sip-shield.conf.legacy-<date>. Runs once.
+# IPs in the old SIP_GUARD lists that aren't already trunks/trusted, one per line.
+legacy_list_ips() {
+    local s x
+    for s in sip_guard_allow issabel_whitelist; do
+        for x in $(ipset list "$s" 2>/dev/null | sed -n '/^Members:/,$p' | tail -n +2); do
+            case " $TRUNK_IPS $TRUSTED_IPS " in *" $x "*|*" ${x%/32} "*) continue ;; esac
+            echo "$x"
+        done
+    done
+}
 _legacy_conf() { [ -f "$CONF_FILE" ] && ! grep -qE '^[[:space:]]*SIP_SHIELD_COUNTRY=' "$CONF_FILE"; }
 
 migrate_legacy_config() {
@@ -131,8 +141,11 @@ migrate_legacy_config() {
     cp -p "$CONF_FILE" "$bak"
     echo "[*] Old-format config found: converting (original kept in $bak)"
 
-    # 1) Exceptions in force: allow_nets.applied (+ anything the conf adds), deduplicated, order kept.
-    nets=$( { cat "$GEOIP_DIR/allow_nets.applied" 2>/dev/null; printf '%s\n' $GEOIP_ALLOW_NETS; } \
+    # 1) Exceptions in force: allow_nets.applied (+ anything the conf adds) + the IPs of the
+    #    old SIP_GUARD lists (sip_guard_allow / issabel_whitelist): someone put them there
+    #    on purpose (e.g. a provider on AWS São Paulo, which RIPE lists as US), so they
+    #    become GeoIP exceptions. Deduplicated, order kept.
+    nets=$( { cat "$GEOIP_DIR/allow_nets.applied" 2>/dev/null; printf '%s\n' $GEOIP_ALLOW_NETS; legacy_list_ips; } \
         | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$' | awk '!seen[$0]++' | xargs)
     sed -i -E '/^[[:space:]]*GEOIP_ALLOW_NETS=/d' "$CONF_FILE"
     printf 'GEOIP_ALLOW_NETS="%s"\n' "$nets" >> "$CONF_FILE"

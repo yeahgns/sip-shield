@@ -21,9 +21,10 @@
 #      explicitamente na configuração;
 #    - IPs que o fail2ban nunca bane (ignoreip de cada jail) -> F2B_IGNORE_IPS;
 #    - portas de gestão já fechadas para fora (ex.: 8088/8089) -> MGMT_PORTS.
+#    - IPs das listas antigas sip_guard_allow / issabel_whitelist -> liberações
+#      (ex.: provedor na AWS São Paulo, que o RIPE lista como EUA).
 #  O que sai: a cadeia SIP_GUARD e as listas antigas (br_ranges, sip_guard_allow,
-#  issabel_whitelist). IPs dessas listas que não estão em nenhuma liberação são
-#  mostrados no relatório e registrados em /var/log/sip-shield.log.
+#  issabel_whitelist), depois de os IPs delas virarem liberação.
 #
 #  Cópia de tudo antes em /root/sip-shield-antes-<data>/ (com o comando para voltar).
 #  Última linha: "RESULTADO ..." (para juntar o resultado da frota).
@@ -52,7 +53,7 @@ else
 fi
 echo "código novo: $SRC ($(git -C "$SRC" log --oneline -1 2>/dev/null))"
 # Sem a conversão sem perdas no código baixado (patch ainda não enviado ao GitHub), não migra.
-grep -q 'migrate_legacy_config' "$SRC/lib/config.sh" && grep -q 'SIP_GUARD' "$SRC/lib/geoip.sh" \
+grep -q 'legacy_list_ips' "$SRC/lib/config.sh" && grep -q 'SIP_GUARD' "$SRC/lib/geoip.sh" \
     || { RC=1; res "status=FALHOU motivo=codigo-do-github-sem-a-migracao-sem-perdas(envie-o-patch)"; }
 
 # ---------------------------------------------------------------- estado atual
@@ -67,7 +68,7 @@ export SIP_SHIELD_COUNTRY=${SIP_SHIELD_COUNTRY:-BR}
 # Lê a configuração do jeito que a versão nova vai ler (inclusive a conversão do formato antigo, só em memória).
 # shellcheck disable=SC1091
 source "$SRC/lib/config.sh"; load_config
-NETS=$( { cat /etc/sip-shield/allow_nets.applied 2>/dev/null; printf '%s\n' $GEOIP_ALLOW_NETS; } \
+NETS=$( { cat /etc/sip-shield/allow_nets.applied 2>/dev/null; printf '%s\n' $GEOIP_ALLOW_NETS; legacy_list_ips; } \
     | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$' | awk '!seen[$0]++' | xargs)
 echo "troncos:        ${TRUNK_IPS:-—}"
 echo "IPs confiáveis: ${TRUSTED_IPS:-—}"
@@ -76,14 +77,8 @@ echo "redes liberadas valendo hoje: ${NETS:-—}"
 GERAL_NETS=$(for n in $NETS; do b=${n#*/}; [ "$b" = "$n" ] && b=32; [ "$b" -lt 8 ] && echo "$n"; done | xargs)
 [ -n "$GERAL_NETS" ] && echo "ATENÇÃO liberação que abre o mundo (GeoIP desligado na prática): $GERAL_NETS"
 
-SOLTOS=""
-for s in sip_guard_allow issabel_whitelist; do
-    for x in $(ipset list "$s" 2>/dev/null | sed -n '/^Members:/,$p' | tail -n +2); do
-        case " $TRUNK_IPS $TRUSTED_IPS $NETS " in *" $x "*|*" $x/32 "*) continue ;; esac
-        SOLTOS="$SOLTOS $x($s)"
-    done
-done
-[ -n "$SOLTOS" ] && echo "IPs soltos nas listas antigas (não passavam pelo GeoIP; saem com o modelo antigo):$SOLTOS"
+SOLTOS=$(legacy_list_ips | xargs)
+[ -n "$SOLTOS" ] && echo "IPs das listas antigas (sip_guard_allow/issabel_whitelist) que viram liberação: $SOLTOS"
 
 F2B=$(grep -hsE '^[[:space:]]*ignoreip' /etc/fail2ban/jail.local /etc/fail2ban/jail.conf /etc/fail2ban/jail.d/*.conf /etc/fail2ban/jail.d/*.local 2>/dev/null \
       | grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?' | grep -v '^127\.' | sort -u | xargs)
@@ -124,7 +119,7 @@ MOTIVO=""
 [ "$VERSAO" = nova ] && MOTIVO="ja-esta-na-versao-nova"
 [ -n "$GERAL_NETS" ] && [ $GERAL = 0 ] && MOTIVO="${MOTIVO:+$MOTIVO,}liberacao-geral($GERAL_NETS)"
 [ -n "$BLOQ" ] && [ $FORCAR = 0 ] && MOTIVO="${MOTIVO:+$MOTIVO,}bloquearia($(echo $BLOQ | tr ' ' ','))"
-EXTRA="soltos=$(echo $SOLTOS | tr ' ' ',')"
+EXTRA="das_listas_antigas=$(echo $SOLTOS | tr ' ' ',')"
 if [ "$MOTIVO" = "ja-esta-na-versao-nova" ]; then res "status=JA-NOVA $EXTRA"; fi
 if [ -n "$MOTIVO" ]; then res "status=BLOQUEADO motivo=$MOTIVO $EXTRA"; fi
 [ $APLICAR = 0 ] && res "status=PRONTO-PARA-MIGRAR $EXTRA"
