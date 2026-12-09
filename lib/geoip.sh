@@ -300,17 +300,33 @@ install_cron() {
 
 # Old model (ipset "br_ranges", per-port rules): remove its rules, the old set and its
 # range file, so they never coexist with the current all-ports rule. Safe to re-run.
+# The old template model also had a SIP_GUARD chain (SIP ports only) that RETURNs
+# for br_ranges / issabel_whitelist / sip_guard_allow and DROPs the rest. Left in
+# place it would silently drop SIP from every exception added to the new ipset, and
+# from new in-country ranges that its frozen br_ranges doesn't have.
+# Its extra IPs are written to the log before the sets go (they never got through
+# the GeoIP DROP anyway: SIP_GUARD only RETURNs, it doesn't ACCEPT).
 migrate_legacy() {
-    local old=br_ranges
+    local old=br_ranges set rule
     [ "$old" = "$BR_IPSET" ] && return 0
+    if iptables -S SIP_GUARD >/dev/null 2>&1; then
+        iptables -S INPUT 2>/dev/null | grep -E -- '-j SIP_GUARD$' | while IFS= read -r rule; do
+            eval "iptables -D ${rule#-A }" 2>/dev/null || true
+        done
+        iptables -F SIP_GUARD 2>/dev/null; iptables -X SIP_GUARD 2>/dev/null \
+            && echo "[+] Old SIP_GUARD chain removed" || echo "[!] Old SIP_GUARD chain still referenced; left in place"
+    fi
     if iptables -S INPUT 2>/dev/null | grep -q -- "--match-set $old "; then
         _ipt_del_matching "match-set $old "
         echo "[+] Old per-port GeoIP rules (ipset $old) removed"
     fi
-    if ipset list -n 2>/dev/null | grep -qx "$old"; then
-        ipset destroy "$old" 2>/dev/null && echo "[+] Old ipset $old removed" \
-            || echo "[!] Old ipset $old is still referenced by some rule; left in place"
-    fi
+    for set in sip_guard_allow issabel_whitelist "$old"; do
+        ipset list -n 2>/dev/null | grep -qx "$set" || continue
+        [ "$set" != "$old" ] && ipset list "$set" 2>/dev/null | sed -n '/^Members:/,$p' | tail -n +2 | grep . \
+            | while read -r ip; do echo "[$(date '+%Y-%m-%d %H:%M:%S')] LEGACY ipset=$set ip=$ip (removed with the old model)" >> /var/log/sip-shield.log; done
+        ipset destroy "$set" 2>/dev/null && echo "[+] Old ipset $set removed" \
+            || echo "[!] Old ipset $set is still referenced by some rule; left in place"
+    done
     rm -f "$GEOIP_DIR/br_ranges.txt"
 }
 
@@ -322,8 +338,11 @@ setup_geoip() {
     fi
     load_ipset       || { echo "[!] Aborting without touching the firewall."; return 1; }
     save_ipset
+    # New rules first, old model out after: no moment without a GeoIP DROP, and if
+    # the new rules can't be applied the old ones stay as they were.
+    apply_iptables_rules || { echo "[!] Rules NOT applied (old rules, if any, left untouched)."; return 1; }
     migrate_legacy
-    apply_iptables_rules || { echo "[!] Rules NOT applied."; return 1; }
+    save_iptables_rules
     install_restore_hook
     install_cron
 }

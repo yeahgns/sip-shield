@@ -112,8 +112,64 @@ _ensure_conf_key() {
     echo "[+] Added missing '$key' to $CONF_FILE"
 }
 
+# ─── Migration from the old template model (pre-ensure.sh) ─────────────────────
+# Old hosts have no SIP_SHIELD_COUNTRY key and kept exceptions in places the new
+# model doesn't read. Converting them losslessly, BEFORE the new code applies:
+#   - GEOIP_ALLOW_NETS: the old code had built-in defaults (e.g. Meta ranges) and
+#     the conf only appended to them ('GEOIP_ALLOW_NETS="$GEOIP_ALLOW_NETS x"').
+#     The list actually in force is allow_nets.applied: write it out explicitly.
+#   - fail2ban: per-jail ignoreip entries (customer IPs) would be overridden by
+#     jail.d/zz-sip-shield.local; carry them into F2B_IGNORE_IPS.
+#   - management ports already dropped for non-loopback (e.g. 8088/8089 added by
+#     hand) join MGMT_PORTS so the 5-minute check keeps them too.
+# The original file is kept as sip-shield.conf.legacy-<date>. Runs once.
+_legacy_conf() { [ -f "$CONF_FILE" ] && ! grep -qE '^[[:space:]]*SIP_SHIELD_COUNTRY=' "$CONF_FILE"; }
+
+migrate_legacy_config() {
+    _legacy_conf || return 0
+    local bak="$CONF_FILE.legacy-$(date +%Y%m%d-%H%M%S)" nets="" f2b="" ports="" ip p
+    cp -p "$CONF_FILE" "$bak"
+    echo "[*] Old-format config found: converting (original kept in $bak)"
+
+    # 1) Exceptions in force: allow_nets.applied (+ anything the conf adds), deduplicated, order kept.
+    nets=$( { cat "$GEOIP_DIR/allow_nets.applied" 2>/dev/null; printf '%s\n' $GEOIP_ALLOW_NETS; } \
+        | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$' | awk '!seen[$0]++' | xargs)
+    sed -i -E '/^[[:space:]]*GEOIP_ALLOW_NETS=/d' "$CONF_FILE"
+    printf 'GEOIP_ALLOW_NETS="%s"\n' "$nets" >> "$CONF_FILE"
+    GEOIP_ALLOW_NETS="$nets"
+    echo "[+] GEOIP_ALLOW_NETS written explicitly: ${nets:-<none>}"
+
+    # 2) fail2ban ignoreip from every jail file (except our own generated one).
+    if ! grep -qE '^[[:space:]]*F2B_IGNORE_IPS=' "$CONF_FILE"; then
+        for ip in $(grep -hsE '^[[:space:]]*ignoreip' /etc/fail2ban/jail.local /etc/fail2ban/jail.conf /etc/fail2ban/jail.d/*.conf /etc/fail2ban/jail.d/*.local 2>/dev/null \
+                    | grep -v 'zz-sip-shield' | grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?'); do
+            case "$ip" in 127.*) continue ;; esac
+            case " $TRUNK_IPS $TRUSTED_IPS $f2b " in *" $ip "*|*" ${ip%/32} "*) continue ;; esac
+            f2b="$f2b $ip"
+        done
+        f2b=$(echo $f2b)
+        printf 'F2B_IGNORE_IPS="%s"\n' "$f2b" >> "$CONF_FILE"
+        F2B_IGNORE_IPS="$f2b"
+        [ -n "$f2b" ] && echo "[+] fail2ban ignoreip carried over to F2B_IGNORE_IPS: $f2b"
+    fi
+
+    # 3) Management ports already closed to non-loopback.
+    if ! grep -qE '^[[:space:]]*MGMT_PORTS=' "$CONF_FILE"; then
+        ports="$MGMT_PORTS"
+        for p in $(iptables -S INPUT 2>/dev/null | grep -E -- '! -s 127\.0\.0\.1/32' | grep -E -- '-j DROP' \
+                   | grep -oE -- '--dport [0-9]+' | awk '{print $2}'); do
+            case " $ports " in *" $p "*) ;; *) ports="$ports $p" ;; esac
+        done
+        MGMT_PORTS=$(echo $ports)
+        printf 'MGMT_PORTS="%s"\n' "$MGMT_PORTS" >> "$CONF_FILE"
+        echo "[+] Management ports kept closed: $MGMT_PORTS"
+    fi
+    chmod 600 "$CONF_FILE"
+}
+
 write_default_config() {
     mkdir -p "$GEOIP_DIR"
+    migrate_legacy_config
     # If a config already exists (possibly from an older version), don't rewrite
     # it — just top up any keys it's missing, so upgrades never lose settings.
     if [ -f "$CONF_FILE" ]; then

@@ -68,6 +68,21 @@ sudo bash install.sh
 
 O instalador é idempotente — rodar de novo (inclusive em hosts ainda no modelo antigo por porta) migra para o modelo atual sem duplicar regras. Tudo é instalado em `/opt/sip-shield`, então o clone pode ser apagado depois.
 
+## Atualizar servidores do modelo antigo (sem `ensure.sh`)
+
+O modelo antigo tinha padrões embutidos (faixas da Meta), a cadeia `SIP_GUARD` e as listas
+`sip_guard_allow`/`issabel_whitelist`. O `migrate-legacy.sh` atualiza sem perder liberação e só
+mexe no firewall se as checagens passarem. Simulação por padrão:
+
+```bash
+ssh -p 14396 root@IP 'bash -s' < migrate-legacy.sh                # simulação
+ssh -p 14396 root@IP 'bash -s -- --aplicar' < migrate-legacy.sh   # migra
+```
+
+Fica de fora (status `BLOQUEADO`) a VM com liberação que abre o mundo (`0.0.0.0/1`...) ou em
+que algum ramal/tronco conectado agora ficaria bloqueado. Antes de migrar guarda tudo em
+`/root/sip-shield-antes-<data>/`, com um `VOLTAR.sh`. A última linha é `RESULTADO ...`.
+
 ## O comando `sip-shield`
 
 Instalado em `/usr/local/bin/sip-shield` — um ponto de entrada só, sem precisar decorar caminhos em `lib/`:
