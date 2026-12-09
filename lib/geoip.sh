@@ -127,7 +127,12 @@ sync_allow_nets() {
     return 0
 }
 
+# Header only (-t): reads the entry count without listing 13k+ members (this runs
+# every 5 minutes on every host). Falls back to counting members on old ipset.
 ipset_count() {
+    local n
+    n=$(ipset list -t "$BR_IPSET" 2>/dev/null | awk -F': ' '/^Number of entries/ {print $2}')
+    [ -n "$n" ] && { echo "$n"; return; }
     ipset list "$BR_IPSET" 2>/dev/null | grep -c '^[0-9]'
 }
 
@@ -293,7 +298,8 @@ install_cron() {
     echo "$((RANDOM % 60)) $((2 + RANDOM % 4)) 1 * * root /bin/bash $INSTALL_DIR/lib/update.sh >> /var/log/sip-shield-update.log 2>&1" >> "$f"
     # Every 5 minutes: put the GeoIP / mgmt-port rules back if something removed them
     # (e.g. Issabel's own firewall rewriting iptables). Silent when all is in place.
-    echo "*/5 * * * * root /bin/bash $INSTALL_DIR/lib/ensure.sh >/dev/null 2>&1" >> "$f"
+    # Start minute (0-4) also randomized: a fleet doesn't run it in the same second.
+    echo "$((RANDOM % 5))-59/5 * * * * root /bin/bash $INSTALL_DIR/lib/ensure.sh >/dev/null 2>&1" >> "$f"
     chmod 644 "$f"
     echo "[+] Cron installed ($f): monthly range refresh + 5-min rule check"
 }
